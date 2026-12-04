@@ -1,0 +1,1398 @@
+#!/usr/bin/env python3
+"""
+app-audit — Environment-agnostic system-wide application & CLI tool tracker + uninstaller.
+
+Stored in ~/app-audit/ (database at ~/app-audit/usage.db).
+Tracks:
+  - APT GUI apps & user-installed CLI tools (filtering out OS/root daemons)
+  - Flatpak & Snap user apps
+  - uv tools, pipx packages, npm global tools
+  - AppImages
+  - Local scripts & binaries (~/.local/bin, /usr/local/bin, ~/go/bin, ~/.cargo/bin, ~/pentest-tools/bin)
+  - GitHub / cloned repositories (~, ~/tools, ~/CustomScripts, /opt)
+
+Detects usage via:
+  1. Live /proc monitoring (works on Sway, GNOME, KDE, X11, Wayland, headless)
+  2. Instant Zsh preexec log (~/app-audit/live_cmds.log) for sub-second CLI tools
+  3. Shell history (~/.zsh_history exact timestamps + ~/.bash_history)
+  4. Config/cache/data timestamps (Day-1 heuristic)
+"""
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+APP_DIR = Path.home() / "app-audit"
+DB_PATH = APP_DIR / "usage.db"
+LIVE_CMD_LOG = APP_DIR / "live_cmds.log"
+UID = os.getuid()
+
+DESKTOP_DIRS = [
+    Path("/usr/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path.home() / ".local" / "share" / "applications",
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+    Path("/var/lib/snapd/desktop/applications"),
+]
+
+SNAP_IGNORE_PREFIXES = (
+    "bare", "core", "gnome-", "gtk-", "gtk2-", "icon-theme-", "mesa-",
+    "snapd", "wine-platform-", "kf5-", "kf6-", "kde-frameworks-",
+)
+
+EXEC_WRAPPERS = {
+    "env", "sh", "bash", "zsh", "dash", "python3", "python", "perl", "ruby",
+    "flatpak", "snap", "pkexec", "sudo", "dbus-launch", "nohup", "time", "timeout",
+}
+
+SKIP_APT_PRIORITIES = {"required", "important", "standard"}
+SKIP_APT_SECTIONS = {
+    "libs", "libdevel", "devel", "oldlibs", "metapackages", "fonts", "kernel",
+    "doc", "localization", "translations", "debug", "x11", "gnome", "kde",
+    "interpreters", "python", "perl", "ruby", "golang", "php", "database",
+}
+
+# OS plumbing / root daemons to exclude from apt-cli noise
+SYSTEM_DAEMON_PREFIXES = (
+    "alsa-", "anacron", "apport", "appstream", "avahi-", "bluez", "brltty",
+    "cloud-init", "console-", "cpu-checker", "cpufrequtils", "cron", "cryptsetup",
+    "cups", "dhcpcd", "dirmngr", "efibootmgr", "eject", "foomatic", "fwupd",
+    "gdm", "gettext", "ghostscript", "gnome-", "gnupg", "gpg-", "grub-",
+    "gsettings-", "gstreamer", "gvfs", "hplip", "ibus", "im-config", "inputattach",
+    "iproute2", "kbd", "kerneloops", "kmod", "language-", "laptop-detect",
+    "lib", "linux-", "lm-sensors", "locales", "logrotate", "lsb-", "lvm2",
+    "memtest", "mesa-", "netplan", "network-manager", "ntfs-3g", "openprinting",
+    "openssh-", "packagekit", "pcmciautils", "pipewire", "plymouth", "policykit",
+    "printer-driver-", "rfkill", "rsyslog", "sensible-utils", "shim-", "snapd",
+    "software-properties", "speech-dispatcher", "spice-vdagent", "systemd-",
+    "tzdata", "ubuntu-", "udev", "update-", "upower", "wireless-tools",
+    "wireplumber", "wpasupplicant", "xcursor-", "xdg-", "xkb-", "xorg",
+    "xserver-", "yaru-",
+)
+
+GITHUB_SEARCH_ROOTS = [
+    Path.home(),
+    Path.home() / "tools",
+    Path.home() / "CustomScripts",
+    Path("/opt"),
+]
+
+
+def init_db() -> sqlite3.Connection:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS apps (
+            app_key TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            source TEXT NOT NULL,
+            exec_bin TEXT NOT NULL,
+            remove_target TEXT NOT NULL DEFAULT '',
+            match_tokens TEXT NOT NULL,
+            size_bytes INTEGER DEFAULT 0,
+            first_seen INTEGER NOT NULL,
+            last_used INTEGER DEFAULT 0,
+            last_used_source TEXT DEFAULT 'unknown',
+            launch_count INTEGER DEFAULT 0,
+            installed INTEGER DEFAULT 1,
+            ignored INTEGER DEFAULT 0
+        )
+    """)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(apps)").fetchall()}
+    if "remove_target" not in cols:
+        conn.execute("ALTER TABLE apps ADD COLUMN remove_target TEXT NOT NULL DEFAULT ''")
+    if "size_bytes" not in cols:
+        conn.execute("ALTER TABLE apps ADD COLUMN size_bytes INTEGER DEFAULT 0")
+    if "ignored" not in cols:
+        conn.execute("ALTER TABLE apps ADD COLUMN ignored INTEGER DEFAULT 0")
+    conn.commit()
+    return conn
+
+
+def format_size(num_bytes: int) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return "-"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num_bytes < 1024.0:
+            if unit in ("B", "KB"):
+                return f"{int(num_bytes)} {unit}"
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} PB"
+
+
+def parse_human_size(text: str) -> int:
+    """Parse strings like '373.5 MB' or '75.4\xa0MB' into bytes."""
+    clean = text.replace("\xa0", " ").strip()
+    m = re.match(r"^([\d.]+)\s*([KMGT]?i?B)$", clean, re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper().replace("IB", "B")
+    mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}.get(unit, 1)
+    return int(val * mult)
+
+
+def dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    try:
+        out = subprocess.check_output(["du", "-sb", str(path)], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        return int(out.split()[0])
+    except Exception:
+        return 0
+
+
+def extract_exec_bin(exec_line: str) -> tuple[str, str]:
+    cleaned = re.sub(r"%[a-zA-Z]", "", exec_line).strip()
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        tokens = cleaned.split()
+    if not tokens:
+        return "", ""
+
+    for i, tok in enumerate(tokens):
+        if os.path.basename(tok) == "flatpak" and i + 1 < len(tokens) and tokens[i + 1] == "run":
+            for arg in tokens[i + 2:]:
+                if not arg.startswith("-"):
+                    return os.path.basename(arg), arg
+        if os.path.basename(tok) == "snap" and i + 1 < len(tokens) and tokens[i + 1] == "run":
+            for arg in tokens[i + 2:]:
+                if not arg.startswith("-"):
+                    return arg, arg
+
+    for i, tok in enumerate(tokens):
+        if os.path.basename(tok) in ("sh", "bash", "zsh", "dash") and i + 2 < len(tokens) and tokens[i + 1] == "-c":
+            return extract_exec_bin(tokens[i + 2])
+        if tok.startswith("-") or ("=" in tok and not tok.startswith("/")):
+            continue
+        base = os.path.basename(tok)
+        if base in EXEC_WRAPPERS:
+            continue
+        return base, ""
+    return "", ""
+
+
+def classify_desktop_source(desktop_path: Path, exec_line: str) -> str:
+    p_str = str(desktop_path)
+    if "flatpak" in p_str or "flatpak run" in exec_line:
+        return "flatpak"
+    if "snapd" in p_str or "/snap/" in exec_line or "snap run" in exec_line:
+        return "snap"
+    if ".appimage" in exec_line.lower():
+        return "appimage"
+    if str(Path.home() / ".local" / "bin") in exec_line:
+        return "local-bin"
+    if p_str.startswith("/usr/share/applications"):
+        return "apt"
+    return "custom"
+
+
+def dpkg_owner_map(paths: list[str]) -> dict[str, str]:
+    if not paths:
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        res = subprocess.run(["dpkg", "-S"] + paths, capture_output=True, text=True, timeout=10)
+        for line in res.stdout.splitlines():
+            if ": " in line:
+                pkg, fpath = line.split(": ", 1)
+                pkg = pkg.split(",")[0].split(":")[0].strip()
+                mapping[fpath.strip()] = pkg
+    except Exception:
+        pass
+    return mapping
+
+
+def dpkg_size_map() -> dict[str, int]:
+    """Return {pkg_name: installed_size_bytes} for all installed APT packages."""
+    sizes: dict[str, int] = {}
+    try:
+        out = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Package}\t${Installed-Size}\n"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5
+        )
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                sizes[parts[0].strip()] = int(parts[1].strip()) * 1024
+    except Exception:
+        pass
+    return sizes
+
+
+def extract_cmd_tokens(cmd_str: str) -> set[str]:
+    """Extract invoked command/script tokens from a shell command string."""
+    found: set[str] = set()
+    cmd_str = cmd_str.strip()
+    if not cmd_str or cmd_str.startswith("#"):
+        return found
+    for part in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd_str):
+        try:
+            toks = shlex.split(part)
+        except ValueError:
+            toks = part.split()
+        if not toks:
+            continue
+        for tok in toks[:5]:
+            if "=" in tok and not tok.startswith("/"):
+                continue
+            base = os.path.basename(tok).lower()
+            if base in EXEC_WRAPPERS:
+                continue
+            if base and not base.startswith("-"):
+                found.add(base)
+                if "/" in tok:
+                    for seg in Path(tok).parts:
+                        sl = seg.lower()
+                        if sl and sl not in (".", "..", "/", "home", "usr", "bin", "local", "opt"):
+                            found.add(sl)
+                break
+    return found
+
+
+def drain_live_cmd_log(conn: sqlite3.Connection) -> int:
+    """Ingest instant Zsh preexec command log into SQLite as live usage."""
+    if not LIVE_CMD_LOG.is_file() or LIVE_CMD_LOG.stat().st_size == 0:
+        return 0
+    tmp_log = APP_DIR / f".live_cmds.{os.getpid()}.tmp"
+    try:
+        os.rename(LIVE_CMD_LOG, tmp_log)
+    except OSError:
+        return 0
+
+    token_events: dict[str, tuple[int, int]] = {}  # token -> (latest_ts, count)
+    try:
+        with open(tmp_log, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t", 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                ts = int(parts[0])
+                for tok in extract_cmd_tokens(parts[1]):
+                    prev_ts, prev_cnt = token_events.get(tok, (0, 0))
+                    token_events[tok] = (max(prev_ts, ts), prev_cnt + 1)
+    finally:
+        try:
+            tmp_log.unlink()
+        except OSError:
+            pass
+
+    if not token_events:
+        return 0
+
+    rows = conn.execute("SELECT app_key, match_tokens, last_used FROM apps WHERE installed = 1").fetchall()
+    updated = 0
+    for r in rows:
+        best_ts = 0
+        total_cnt = 0
+        for tok in json.loads(r["match_tokens"]):
+            if tok in token_events:
+                ts, cnt = token_events[tok]
+                if ts > best_ts:
+                    best_ts = ts
+                total_cnt += cnt
+        if best_ts > 0:
+            new_ts = max(best_ts, r["last_used"])
+            conn.execute("""
+                UPDATE apps
+                SET last_used = ?, last_used_source = 'live', launch_count = launch_count + ?
+                WHERE app_key = ?
+            """, (new_ts, total_cnt, r["app_key"]))
+            updated += 1
+    if updated:
+        conn.commit()
+    return updated
+
+
+def parse_shell_history() -> dict[str, int]:
+    usage: dict[str, int] = {}
+
+    def record(cmd_str: str, ts: int):
+        for tok in extract_cmd_tokens(cmd_str):
+            if ts > usage.get(tok, 0):
+                usage[tok] = ts
+
+    zsh_hist = Path.home() / ".zsh_history"
+    if zsh_hist.is_file():
+        try:
+            with open(zsh_hist, "rb") as f:
+                raw = f.read().decode("utf-8", errors="ignore")
+            cur_ts = 0
+            for line in raw.splitlines():
+                m = re.match(r"^:\s*(\d+):\d+;(.*)$", line)
+                if m:
+                    cur_ts = int(m.group(1))
+                    record(m.group(2), cur_ts)
+                elif cur_ts > 0 and line.strip():
+                    record(line, cur_ts)
+        except OSError:
+            pass
+
+    bash_hist = Path.home() / ".bash_history"
+    if bash_hist.is_file():
+        try:
+            fallback_ts = int(bash_hist.stat().st_mtime)
+            with open(bash_hist, "r", encoding="utf-8", errors="ignore") as f:
+                cur_ts = fallback_ts
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("#") and line[1:].isdigit():
+                        cur_ts = int(line[1:])
+                    else:
+                        record(line, cur_ts)
+        except OSError:
+            pass
+
+    return usage
+
+
+def latest_mtime_shallow(path: Path, max_depth: int = 2) -> int:
+    if not path.exists():
+        return 0
+    newest = 0
+    try:
+        newest = int(path.stat().st_mtime)
+        if not path.is_dir():
+            return newest
+        stack = [(path, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if depth >= max_depth:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_mtime > newest:
+                                newest = int(st.st_mtime)
+                            if entry.is_dir(follow_symlinks=False) and entry.name != ".git":
+                                stack.append((Path(entry.path), depth + 1))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return newest
+
+
+def heuristic_last_used(name: str, source: str, exec_bin: str, remove_target: str) -> int:
+    home = Path.home()
+    candidates: list[Path] = []
+
+    if source == "flatpak" and remove_target:
+        candidates.append(home / ".var" / "app" / remove_target)
+    if source == "snap" and remove_target:
+        candidates.append(home / "snap" / remove_target)
+    if source == "github" and remove_target:
+        repo = Path(remove_target)
+        if repo.exists():
+            candidates.append(repo)
+
+    slugs = set()
+    for raw in (exec_bin, name.lower(), name.lower().replace(" ", "-"), name.lower().replace(" ", "")):
+        raw = raw.strip()
+        if raw and len(raw) >= 2:
+            slugs.add(raw)
+            if "-" in raw:
+                slugs.add(raw.split("-")[0])
+
+    for slug in slugs:
+        for base in (home / ".config", home / ".cache", home / ".local" / "share", home / ".local" / "state"):
+            p = base / slug
+            if p.exists():
+                candidates.append(p)
+
+    cfg_dir = home / ".config"
+    if cfg_dir.is_dir():
+        try:
+            for entry in os.scandir(cfg_dir):
+                el = entry.name.lower()
+                if any(el == s or (len(s) >= 4 and el.startswith(s)) for s in slugs):
+                    candidates.append(Path(entry.path))
+        except OSError:
+            pass
+
+    if source in ("local-bin", "usr-local-bin", "go-bin", "cargo-bin", "pentest-bin") and remove_target:
+        p = Path(remove_target)
+        if p.exists():
+            try:
+                st = p.stat()
+                if st.st_atime > st.st_mtime + 60:
+                    return int(st.st_atime)
+            except OSError:
+                pass
+
+    best = 0
+    for c in candidates:
+        m = latest_mtime_shallow(c, max_depth=2)
+        if m > best:
+            best = m
+    return best
+
+
+def discover_apt_cli_tools(already_tracked_bins: set[str], pkg_sizes: dict[str, int]) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    try:
+        manual = set(
+            subprocess.check_output(["apt-mark", "showmanual"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            .strip().splitlines()
+        )
+        meta_out = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Package}\t${Priority}\t${Section}\n"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5
+        )
+    except Exception:
+        return found
+
+    candidate_pkgs: list[str] = []
+    for line in meta_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        pkg, prio, sect = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if pkg not in manual or prio in SKIP_APT_PRIORITIES:
+            continue
+        if sect.split("/")[-1] in SKIP_APT_SECTIONS:
+            continue
+        if any(pkg == p or pkg.startswith(p) for p in SYSTEM_DAEMON_PREFIXES):
+            continue
+        candidate_pkgs.append(pkg)
+
+    for pkg in candidate_pkgs:
+        try:
+            files = subprocess.check_output(
+                ["dpkg", "-L", pkg], text=True, stderr=subprocess.DEVNULL, timeout=2
+            ).splitlines()
+        except Exception:
+            continue
+        # Skip system daemons that ship systemd system services
+        if any(f.startswith(("/lib/systemd/system/", "/usr/lib/systemd/system/")) and f.endswith(".service") for f in files):
+            continue
+        bins = [
+            os.path.basename(f) for f in files
+            if (f.startswith("/usr/bin/") or f.startswith("/usr/sbin/"))
+            and f.count("/") == 3 and os.path.isfile(f) and os.access(f, os.X_OK)
+        ]
+        if not bins or any(b.lower() in already_tracked_bins for b in bins):
+            continue
+        primary_bin = pkg if pkg in bins else bins[0]
+        app_key = f"apt-cli:{pkg.lower()}"
+        found[app_key] = {
+            "app_key": app_key,
+            "name": pkg,
+            "source": "apt-cli",
+            "exec_bin": primary_bin,
+            "remove_target": pkg,
+            "size_bytes": pkg_sizes.get(pkg, 0),
+            "match_tokens": sorted({pkg.lower(), *(b.lower() for b in bins[:8])}),
+        }
+    return found
+
+
+def discover_uv_pipx_npm() -> tuple[dict[str, dict], set[str]]:
+    """Discover tools installed via uv tool, pipx, and npm -g. Returns (apps, managed_bin_names)."""
+    found: dict[str, dict] = {}
+    managed_bins: set[str] = set()
+
+    # 1. uv tool list
+    try:
+        out = subprocess.check_output(["uv", "tool", "list"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        cur_pkg = None
+        cur_bins: list[str] = []
+        uv_tools_dir = Path.home() / ".local" / "share" / "uv" / "tools"
+
+        def flush_uv():
+            if not cur_pkg:
+                return
+            app_key = f"uv-tool:{cur_pkg.lower()}"
+            toks = sorted({cur_pkg.lower(), *(b.lower() for b in cur_bins)})
+            for b in cur_bins:
+                managed_bins.add(b.lower())
+            found[app_key] = {
+                "app_key": app_key,
+                "name": cur_pkg,
+                "source": "uv-tool",
+                "exec_bin": cur_bins[0] if cur_bins else cur_pkg,
+                "remove_target": cur_pkg,
+                "size_bytes": dir_size_bytes(uv_tools_dir / cur_pkg),
+                "match_tokens": toks,
+            }
+
+        for line in out.splitlines():
+            if line.startswith("- "):
+                cur_bins.append(line[2:].strip())
+            elif line.strip() and not line.startswith(" "):
+                flush_uv()
+                cur_pkg = line.split()[0].strip()
+                cur_bins = []
+        flush_uv()
+    except Exception:
+        pass
+
+    # 2. pipx list --json
+    try:
+        out = subprocess.check_output(["pipx", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        data = json.loads(out)
+        pipx_venvs = Path.home() / ".local" / "share" / "pipx" / "venvs"
+        for pkg, info in data.get("venvs", {}).items():
+            apps_list = info.get("metadata", {}).get("main_package", {}).get("apps", [])
+            for b in apps_list:
+                managed_bins.add(b.lower())
+            app_key = f"pipx:{pkg.lower()}"
+            found[app_key] = {
+                "app_key": app_key,
+                "name": pkg,
+                "source": "pipx",
+                "exec_bin": apps_list[0] if apps_list else pkg,
+                "remove_target": pkg,
+                "size_bytes": dir_size_bytes(pipx_venvs / pkg),
+                "match_tokens": sorted({pkg.lower(), *(b.lower() for b in apps_list)}),
+            }
+    except Exception:
+        pass
+
+    # 3. npm list -g --depth=0 --json (skip corepack & npm itself)
+    try:
+        out = subprocess.check_output(["npm", "list", "-g", "--depth=0", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        data = json.loads(out)
+        npm_root = subprocess.check_output(["npm", "root", "-g"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+        for pkg in data.get("dependencies", {}).keys():
+            if pkg in ("npm", "corepack", "pnpm", "yarn"):
+                continue
+            app_key = f"npm-global:{pkg.lower()}"
+            short = pkg.split("/")[-1].lower()
+            managed_bins.add(short)
+            found[app_key] = {
+                "app_key": app_key,
+                "name": pkg,
+                "source": "npm-global",
+                "exec_bin": short,
+                "remove_target": pkg,
+                "size_bytes": dir_size_bytes(Path(npm_root) / pkg),
+                "match_tokens": sorted({pkg.lower(), short}),
+            }
+    except Exception:
+        pass
+
+    return found, managed_bins
+
+
+def discover_github_repos() -> dict[str, dict]:
+    repos: dict[str, dict] = {}
+    seen_real: set[str] = set()
+
+    for root in GITHUB_SEARCH_ROOTS:
+        if not root.is_dir():
+            continue
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            p = Path(entry.path)
+            if p.resolve() == APP_DIR.resolve():
+                continue
+            if not (p / ".git").exists():
+                continue
+            real = str(p.resolve())
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+
+            app_key = f"github:{entry.name.lower()}"
+            repos[app_key] = {
+                "app_key": app_key,
+                "name": entry.name,
+                "source": "github",
+                "exec_bin": str(p),
+                "remove_target": str(p),
+                "size_bytes": dir_size_bytes(p),
+                "match_tokens": sorted({entry.name.lower(), real.lower()}),
+            }
+    return repos
+
+
+def discover_apps() -> dict[str, dict]:
+    apps: dict[str, dict] = {}
+    apt_desktop_paths: dict[str, str] = {}
+    tracked_bins: set[str] = set()
+    pkg_sizes = dpkg_size_map()
+
+    # Pre-fetch Flatpak sizes
+    flatpak_sizes: dict[str, int] = {}
+    flatpak_names: dict[str, str] = {}
+    try:
+        out = subprocess.check_output(
+            ["flatpak", "list", "--app", "--columns=application,name,size"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5
+        )
+        for line in out.strip().splitlines():
+            parts = line.split("\t")
+            if parts and parts[0].strip():
+                aid = parts[0].strip()
+                flatpak_names[aid] = parts[1].strip() if len(parts) > 1 else aid
+                flatpak_sizes[aid] = parse_human_size(parts[2]) if len(parts) > 2 else 0
+    except Exception:
+        pass
+
+    # 1. Desktop entries (.desktop)
+    for ddir in DESKTOP_DIRS:
+        if not ddir.is_dir():
+            continue
+        for f in sorted(ddir.glob("*.desktop")):
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(f, encoding="utf-8")
+            except Exception:
+                continue
+            if "Desktop Entry" not in cp:
+                continue
+            entry = cp["Desktop Entry"]
+            if entry.get("Type") != "Application":
+                continue
+            if entry.get("NoDisplay", "").lower() == "true" or entry.get("Hidden", "").lower() == "true":
+                continue
+
+            name = entry.get("Name", "").strip()
+            exec_line = entry.get("Exec", "").strip()
+            if not name or not exec_line:
+                continue
+
+            exec_bin, special_id = extract_exec_bin(exec_line)
+            if not exec_bin:
+                continue
+
+            source = classify_desktop_source(f, exec_line)
+            if source == "flatpak" and not special_id:
+                special_id = f.stem
+            if source == "snap" and not special_id:
+                special_id = f.stem.split("_")[0]
+
+            app_key = f"{source}:{(special_id or f.stem).lower()}"
+            tokens = {exec_bin.lower(), f.stem.lower()}
+            if "-" in exec_bin:
+                first_part = exec_bin.split("-")[0].lower()
+                if len(first_part) >= 4 and first_part not in ("gnome", "xfce4", "mate", "system", "software", "update"):
+                    tokens.add(first_part)
+            if special_id:
+                tokens.add(special_id.lower())
+                if "." in special_id:
+                    tokens.add(special_id.split(".")[-1].lower())
+            wm_class = entry.get("StartupWMClass", "").strip().lower()
+            if wm_class:
+                tokens.add(wm_class)
+
+            remove_target = special_id if source in ("flatpak", "snap") else ""
+            size_bytes = flatpak_sizes.get(special_id, 0) if source == "flatpak" else 0
+            if source == "appimage":
+                m = re.search(r"(/\S+\.[Aa]pp[Ii]mage)", exec_line)
+                if m:
+                    remove_target = m.group(1)
+                    size_bytes = dir_size_bytes(Path(remove_target))
+
+            apps[app_key] = {
+                "app_key": app_key,
+                "name": name,
+                "source": source,
+                "exec_bin": exec_bin,
+                "remove_target": remove_target,
+                "size_bytes": size_bytes,
+                "match_tokens": sorted(t for t in tokens if len(t) >= 2),
+            }
+            tracked_bins.add(exec_bin.lower())
+            if source == "apt":
+                apt_desktop_paths[str(f)] = app_key
+
+    pkg_map = dpkg_owner_map(list(apt_desktop_paths.keys()))
+    for dpath, app_key in apt_desktop_paths.items():
+        if dpath in pkg_map:
+            pkg = pkg_map[dpath]
+            apps[app_key]["remove_target"] = pkg
+            apps[app_key]["size_bytes"] = pkg_sizes.get(pkg, 0)
+
+    # 2. Flatpak user apps (any without .desktop)
+    for app_id, name in flatpak_names.items():
+        app_key = f"flatpak:{app_id.lower()}"
+        if app_key not in apps:
+            short = app_id.split(".")[-1].lower()
+            apps[app_key] = {
+                "app_key": app_key,
+                "name": name,
+                "source": "flatpak",
+                "exec_bin": short,
+                "remove_target": app_id,
+                "size_bytes": flatpak_sizes.get(app_id, 0),
+                "match_tokens": sorted({app_id.lower(), short}),
+            }
+
+    # 3. Snap user apps
+    try:
+        out = subprocess.check_output(["snap", "list"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        for line in out.strip().splitlines()[1:]:
+            cols = line.split()
+            if not cols:
+                continue
+            snap_name = cols[0]
+            if any(snap_name == p or snap_name.startswith(p) for p in SNAP_IGNORE_PREFIXES):
+                continue
+            app_key = f"snap:{snap_name.lower()}"
+            if app_key not in apps:
+                apps[app_key] = {
+                    "app_key": app_key,
+                    "name": snap_name,
+                    "source": "snap",
+                    "exec_bin": snap_name,
+                    "remove_target": snap_name,
+                    "size_bytes": dir_size_bytes(Path(f"/snap/{snap_name}/current")),
+                    "match_tokens": [snap_name.lower()],
+                }
+    except Exception:
+        pass
+
+    # 4. uv tool, pipx, npm -g (before local-bin so managed symlinks aren't duplicated)
+    pm_apps, managed_bins = discover_uv_pipx_npm()
+    for k, v in pm_apps.items():
+        apps.setdefault(k, v)
+
+    # 5. User-installed APT CLI tools (system daemons filtered out)
+    for k, v in discover_apt_cli_tools(tracked_bins, pkg_sizes).items():
+        apps.setdefault(k, v)
+
+    # 6. Local & user-installed binary directories
+    bin_sources = [
+        ("local-bin", Path.home() / ".local" / "bin"),
+        ("usr-local-bin", Path("/usr/local/bin")),
+        ("go-bin", Path.home() / "go" / "bin"),
+        ("cargo-bin", Path.home() / ".cargo" / "bin"),
+        ("pentest-bin", Path.home() / "pentest-tools" / "bin"),
+    ]
+    for src_name, bdir in bin_sources:
+        if not bdir.is_dir():
+            continue
+        for item in sorted(bdir.iterdir()):
+            if item.name.startswith(".") or item.is_dir() or item.name == "app-audit":
+                continue
+            if item.name.lower() in managed_bins:
+                continue
+            if not os.access(item, os.X_OK):
+                continue
+            app_key = f"{src_name}:{item.name.lower()}"
+            if app_key not in apps:
+                apps[app_key] = {
+                    "app_key": app_key,
+                    "name": item.name,
+                    "source": src_name,
+                    "exec_bin": item.name,
+                    "remove_target": str(item),
+                    "size_bytes": dir_size_bytes(item),
+                    "match_tokens": [item.name.lower()],
+                }
+
+    # 7. GitHub / cloned repositories
+    for k, v in discover_github_repos().items():
+        apps.setdefault(k, v)
+
+    # 8. Standalone AppImages
+    for adir in (Path.home() / "Applications", Path.home() / "Downloads", Path.home()):
+        if not adir.is_dir():
+            continue
+        for item in adir.glob("*.[Aa]pp[Ii]mage"):
+            stem = item.stem
+            app_key = f"appimage:{stem.lower()}"
+            if app_key not in apps:
+                apps[app_key] = {
+                    "app_key": app_key,
+                    "name": stem,
+                    "source": "appimage",
+                    "exec_bin": item.name,
+                    "remove_target": str(item),
+                    "size_bytes": dir_size_bytes(item),
+                    "match_tokens": [item.name.lower(), stem.lower()],
+                }
+
+    return apps
+
+
+def sync_inventory(conn: sqlite3.Connection) -> int:
+    now = int(time.time())
+    discovered = discover_apps()
+    hist_usage = parse_shell_history()
+
+    conn.execute("UPDATE apps SET installed = 0")
+
+    for app_key, info in discovered.items():
+        row = conn.execute("SELECT last_used, last_used_source FROM apps WHERE app_key = ?", (app_key,)).fetchone()
+        tokens_json = json.dumps(info["match_tokens"])
+
+        hist_ts = 0
+        for tok in info["match_tokens"]:
+            if tok in hist_usage and hist_usage[tok] > hist_ts:
+                hist_ts = hist_usage[tok]
+
+        if row is None:
+            if hist_ts > 0:
+                best_ts, best_src = hist_ts, "history"
+            else:
+                h_time = heuristic_last_used(info["name"], info["source"], info["exec_bin"], info["remove_target"])
+                best_ts, best_src = (h_time, "heuristic") if h_time > 0 else (0, "unknown")
+            conn.execute("""
+                INSERT INTO apps (app_key, name, source, exec_bin, remove_target, match_tokens, size_bytes, first_seen, last_used, last_used_source, launch_count, installed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
+            """, (app_key, info["name"], info["source"], info["exec_bin"], info["remove_target"], tokens_json, info.get("size_bytes", 0), now, best_ts, best_src))
+        else:
+            cur_ts = row["last_used"]
+            cur_src = row["last_used_source"]
+            new_ts, new_src = cur_ts, cur_src
+
+            if hist_ts > new_ts:
+                new_ts, new_src = hist_ts, "history"
+            elif cur_src not in ("live", "history"):
+                h_time = heuristic_last_used(info["name"], info["source"], info["exec_bin"], info["remove_target"])
+                if h_time > new_ts:
+                    new_ts, new_src = h_time, "heuristic"
+
+            conn.execute("""
+                UPDATE apps
+                SET name=?, source=?, exec_bin=?, remove_target=?, match_tokens=?, size_bytes=?, last_used=?, last_used_source=?, installed=1
+                WHERE app_key=?
+            """, (info["name"], info["source"], info["exec_bin"], info["remove_target"], tokens_json, info.get("size_bytes", 0), new_ts, new_src, app_key))
+
+    conn.commit()
+    drain_live_cmd_log(conn)
+    return len(discovered)
+
+
+def snapshot_running_processes() -> list[tuple[int, set[str]]]:
+    results: list[tuple[int, set[str]]] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return results
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        pdir = f"/proc/{pid}"
+        try:
+            if os.stat(pdir).st_uid != UID:
+                continue
+        except OSError:
+            continue
+
+        tokens: set[str] = set()
+        try:
+            with open(f"{pdir}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                c = f.read().strip().lower()
+                if c:
+                    tokens.add(c)
+        except OSError:
+            continue
+
+        try:
+            exe = os.readlink(f"{pdir}/exe")
+            base = os.path.basename(exe).lower()
+            if base:
+                tokens.add(base)
+            if "/snap/" in exe:
+                m = re.search(r"/snap/([^/]+)/", exe)
+                if m:
+                    tokens.add(m.group(1).lower())
+        except OSError:
+            pass
+
+        try:
+            with open(f"{pdir}/cmdline", "rb") as f:
+                raw = f.read().split(b"\x00")
+            args = [a.decode("utf-8", errors="ignore") for a in raw if a]
+            for a in args[:4]:
+                base = os.path.basename(a).lower()
+                if base and not base.startswith("-"):
+                    tokens.add(base)
+                if ".appimage" in a.lower():
+                    tokens.add(os.path.basename(a).lower())
+        except OSError:
+            pass
+
+        try:
+            with open(f"{pdir}/cgroup", "r", encoding="utf-8", errors="ignore") as f:
+                cg = f.read()
+            m = re.search(r"app-flatpak-([^-]+)-\d+\.scope", cg)
+            if m:
+                tokens.add(m.group(1).lower())
+        except OSError:
+            pass
+
+        try:
+            cwd = os.readlink(f"{pdir}/cwd").lower()
+            if cwd and cwd != "/":
+                tokens.add(cwd)
+        except OSError:
+            pass
+
+        if tokens:
+            results.append((pid, tokens))
+
+    return results
+
+
+def poll_once(conn: sqlite3.Connection, seen_pids: set[tuple[str, int]]) -> int:
+    drain_live_cmd_log(conn)
+    rows = conn.execute("SELECT app_key, match_tokens FROM apps WHERE installed = 1").fetchall()
+    token_to_keys: dict[str, list[str]] = {}
+    for r in rows:
+        for tok in json.loads(r["match_tokens"]):
+            token_to_keys.setdefault(tok, []).append(r["app_key"])
+
+    procs = snapshot_running_processes()
+    now = int(time.time())
+    active_pairs: set[tuple[str, int]] = set()
+    updated_keys: set[str] = set()
+    new_launches: dict[str, int] = {}
+
+    for pid, ptokens in procs:
+        for pt in ptokens:
+            if pt in token_to_keys:
+                for app_key in token_to_keys[pt]:
+                    pair = (app_key, pid)
+                    active_pairs.add(pair)
+                    updated_keys.add(app_key)
+                    if pair not in seen_pids:
+                        new_launches[app_key] = new_launches.get(app_key, 0) + 1
+
+    seen_pids.intersection_update(active_pairs)
+    seen_pids.update(active_pairs)
+
+    for app_key in updated_keys:
+        inc = 1 if app_key in new_launches else 0
+        conn.execute("""
+            UPDATE apps
+            SET last_used = ?, last_used_source = 'live', launch_count = launch_count + ?
+            WHERE app_key = ?
+        """, (now, inc, app_key))
+
+    if updated_keys:
+        conn.commit()
+    return len(updated_keys)
+
+
+def run_daemon(interval: int):
+    conn = init_db()
+    sync_inventory(conn)
+    seen_pids: set[tuple[str, int]] = set()
+    last_sync = time.time()
+    running = True
+
+    def _stop(_sig, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    while running:
+        try:
+            poll_once(conn, seen_pids)
+            if time.time() - last_sync > 900:
+                sync_inventory(conn)
+                last_sync = time.time()
+        except Exception as e:
+            print(f"[app-audit] poll error: {e}", file=sys.stderr)
+        for _ in range(interval):
+            if not running:
+                break
+            time.sleep(1)
+
+    conn.close()
+
+
+def format_age(ts: int, now: int) -> str:
+    if ts <= 0:
+        return "never / unknown"
+    diff = max(0, now - ts)
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86400:
+        return f"{diff // 3600}h ago"
+    days = diff // 86400
+    if days < 30:
+        return f"{days}d ago"
+    months = days // 30
+    return f"{months}mo ({days}d) ago"
+
+
+def build_remove_action(row: sqlite3.Row) -> tuple[str, list[str] | None, str]:
+    src = row["source"]
+    target = row["remove_target"]
+
+    if src in ("apt", "apt-cli"):
+        return (f"sudo apt purge -y {target}", ["sudo", "apt", "purge", "-y", target], "") if target else ("Cannot determine APT package", None, "")
+    if src == "flatpak":
+        return (f"flatpak uninstall --delete-data -y {target}", ["flatpak", "uninstall", "--delete-data", "-y", target], "") if target else ("Cannot determine Flatpak ID", None, "")
+    if src == "snap":
+        return (f"sudo snap remove --purge {target}", ["sudo", "snap", "remove", "--purge", target], "") if target else ("Cannot determine Snap name", None, "")
+    if src == "uv-tool":
+        return (f"uv tool uninstall {target}", ["uv", "tool", "uninstall", target], "") if target else ("Unknown uv tool", None, "")
+    if src == "pipx":
+        return (f"pipx uninstall {target}", ["pipx", "uninstall", target], "") if target else ("Unknown pipx pkg", None, "")
+    if src == "npm-global":
+        return (f"npm uninstall -g {target}", ["npm", "uninstall", "-g", target], "") if target else ("Unknown npm pkg", None, "")
+    if src == "usr-local-bin":
+        return (f"sudo rm -f {target}", ["sudo", "rm", "-f", target], target) if target else ("Unknown path", None, "")
+    if src in ("local-bin", "go-bin", "cargo-bin", "pentest-bin", "appimage"):
+        return (f"rm -f {target}", None, target) if target else ("Unknown file path", None, "")
+    if src == "github":
+        return (f"rm -rf {target}", None, target) if target else ("Unknown repo path", None, "")
+
+    return ("Unsupported custom entry (remove manually)", None, "")
+
+
+def execute_remove_row(conn: sqlite3.Connection, row: sqlite3.Row, dry_run: bool = False, yes: bool = False) -> bool:
+    desc, cmd, fpath = build_remove_action(row)
+    print(f"\nApplication : {row['name']}  ({format_size(row['size_bytes'])})")
+    print(f"Source      : {row['source']}")
+    print(f"App key     : {row['app_key']}")
+    print(f"Action      : {desc}")
+
+    if cmd is None and not fpath:
+        print("Cannot automatically remove this entry.")
+        return False
+    if dry_run:
+        print("[dry-run] No changes made.")
+        return True
+    if not yes:
+        try:
+            ans = input("Proceed with removal? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return False
+        if ans not in ("y", "yes"):
+            print("Skipped.")
+            return False
+
+    ok = False
+    if cmd is not None:
+        ok = (subprocess.run(cmd).returncode == 0)
+    elif fpath:
+        p = Path(fpath)
+        if not p.exists() and not p.is_symlink():
+            ok = True
+        elif p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+            ok = True
+        else:
+            p.unlink()
+            ok = True
+
+    if ok:
+        conn.execute("UPDATE apps SET installed = 0 WHERE app_key = ?", (row["app_key"],))
+        conn.commit()
+        print(f"Removed '{row['name']}'.")
+    else:
+        print("Removal command failed.", file=sys.stderr)
+    return ok
+
+
+def find_matching_rows(conn: sqlite3.Connection, query: str, include_ignored: bool = False) -> list[sqlite3.Row]:
+    q = query.strip().lower()
+    ign = "" if include_ignored else "AND ignored = 0"
+    rows = conn.execute(f"SELECT * FROM apps WHERE installed = 1 {ign} AND lower(app_key) = ?", (q,)).fetchall()
+    if not rows:
+        like = f"%{q}%"
+        rows = conn.execute(f"""
+            SELECT * FROM apps
+            WHERE installed = 1 {ign} AND (lower(app_key) LIKE ? OR lower(name) LIKE ? OR lower(exec_bin) LIKE ?)
+            ORDER BY name ASC
+        """, (like, like, like)).fetchall()
+    return rows
+
+
+def cmd_remove(args):
+    conn = init_db()
+    rows = find_matching_rows(conn, args.query, include_ignored=False)
+    if not rows:
+        # Check if protected/ignored
+        ign_rows = find_matching_rows(conn, args.query, include_ignored=True)
+        if ign_rows:
+            print(f"'{args.query}' is in your protected/ignored list. Run 'app-audit unignore {args.query}' first.")
+        else:
+            print(f"No installed application matched '{args.query}'.")
+        sys.exit(1)
+
+    if len(rows) > 1:
+        print(f"Multiple matches for '{args.query}':")
+        for idx, r in enumerate(rows, 1):
+            print(f"  [{idx}] {r['name']} ({r['source']}, {format_size(r['size_bytes'])})  key={r['app_key']}")
+        if args.dry_run:
+            return
+        try:
+            pick = input("Select number to remove (or Enter to cancel): ").strip()
+            if not pick or not pick.isdigit() or not (1 <= int(pick) <= len(rows)):
+                print("Cancelled.")
+                return
+            row = rows[int(pick) - 1]
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return
+    else:
+        row = rows[0]
+
+    if not execute_remove_row(conn, row, dry_run=args.dry_run, yes=args.yes):
+        sys.exit(1)
+
+
+def cmd_ignore(args, ignore_val: int):
+    conn = init_db()
+    rows = find_matching_rows(conn, args.query, include_ignored=True)
+    if not rows:
+        print(f"No installed application matched '{args.query}'.")
+        sys.exit(1)
+    if len(rows) > 1:
+        print(f"Multiple matches for '{args.query}':")
+        for idx, r in enumerate(rows, 1):
+            print(f"  [{idx}] {r['name']} ({r['source']})  key={r['app_key']}")
+        try:
+            pick = input("Select number (or 'a' for all, Enter to cancel): ").strip().lower()
+            if pick == "a":
+                targets = rows
+            elif pick.isdigit() and 1 <= int(pick) <= len(rows):
+                targets = [rows[int(pick) - 1]]
+            else:
+                print("Cancelled.")
+                return
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return
+    else:
+        targets = rows
+
+    verb = "Protected/ignored" if ignore_val else "Restored"
+    for r in targets:
+        conn.execute("UPDATE apps SET ignored = ? WHERE app_key = ?", (ignore_val, r["app_key"]))
+        print(f"{verb}: {r['name']} ({r['app_key']})")
+    conn.commit()
+
+
+def query_report_rows(conn: sqlite3.Connection, days=None, never=False, source="all", include_ignored=False, sort="age"):
+    now = int(time.time())
+    query = "SELECT * FROM apps WHERE installed = 1"
+    params: list = []
+
+    if not include_ignored:
+        query += " AND ignored = 0"
+    if source and source != "all":
+        query += " AND source = ?"
+        params.append(source)
+    if never:
+        query += " AND last_used = 0"
+    elif days is not None:
+        query += " AND last_used <= ?"
+        params.append(now - days * 86400)
+
+    if sort == "size":
+        query += " ORDER BY size_bytes DESC, last_used ASC"
+    else:
+        query += " ORDER BY last_used ASC, size_bytes DESC, name ASC"
+
+    return conn.execute(query, params).fetchall(), now
+
+
+def cmd_clean(args):
+    conn = init_db()
+    drain_live_cmd_log(conn)
+    rows, now = query_report_rows(conn, days=args.days, never=args.never, source=args.source, include_ignored=False, sort=args.sort)
+    if not rows:
+        print("Nothing to clean matching those filters.")
+        return
+
+    if args.fzf and shutil.which("fzf"):
+        lines = []
+        row_map: dict[str, sqlite3.Row] = {}
+        for r in rows:
+            age = format_age(r["last_used"], now)
+            sz = format_size(r["size_bytes"])
+            line = f"{r['app_key']}\t{age:<18} {sz:>9}  {r['source']:<12} {r['name']}"
+            lines.append(line)
+            row_map[r["app_key"]] = r
+        proc = subprocess.run(
+            ["fzf", "-m", "--with-nth=2..", "--delimiter=\t", "--prompt=Select apps to remove (Tab=multi, Enter=confirm): "],
+            input="\n".join(lines), text=True, stdout=subprocess.PIPE
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            print("Cancelled.")
+            return
+        for sel in proc.stdout.strip().splitlines():
+            key = sel.split("\t", 1)[0]
+            if key in row_map:
+                execute_remove_row(conn, row_map[key], dry_run=args.dry_run, yes=False)
+        return
+
+    print(f"Interactive cleanup: {len(rows)} candidate(s) (r=remove, i=ignore/protect, s=skip, q=quit)\n")
+    for idx, r in enumerate(rows, 1):
+        age = format_age(r["last_used"], now)
+        sz = format_size(r["size_bytes"])
+        desc, _, _ = build_remove_action(r)
+        print(f"[{idx}/{len(rows)}] {r['name']}  |  {r['source']}  |  {sz}  |  last used: {age}")
+        print(f"      action: {desc}")
+        try:
+            ans = input("      [r]emove / [i]gnore / [s]kip / [q]uit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nStopped.")
+            return
+        if ans == "q":
+            return
+        if ans == "i":
+            conn.execute("UPDATE apps SET ignored = 1 WHERE app_key = ?", (r["app_key"],))
+            conn.commit()
+            print("      -> Ignored & protected.\n")
+        elif ans == "r":
+            execute_remove_row(conn, r, dry_run=args.dry_run, yes=True)
+            print()
+        else:
+            print()
+
+
+def cmd_report(args):
+    conn = init_db()
+    if args.rescan:
+        sync_inventory(conn)
+        poll_once(conn, set())
+    else:
+        drain_live_cmd_log(conn)
+
+    rows, now = query_report_rows(
+        conn, days=args.days, never=args.never, source=args.source,
+        include_ignored=args.include_ignored, sort=args.sort
+    )
+
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], indent=2))
+        return
+
+    if not rows:
+        print("No matching applications found.")
+        return
+
+    print(f"{'LAST USED':<19} {'SIZE':>9}  {'SOURCE':<12} {'DETECTED':<9} {'RUNS':<4} {'NAME':<26} {'TARGET / BINARY'}")
+    print("-" * 112)
+    shown = rows[:args.limit] if args.limit else rows
+    total_sz = sum(r["size_bytes"] or 0 for r in rows)
+    for r in shown:
+        age = format_age(r["last_used"], now)
+        sz = format_size(r["size_bytes"])
+        name = ("*" if r["ignored"] else "") + r["name"][:25]
+        target = r["remove_target"] or r["exec_bin"]
+        print(f"{age:<19} {sz:>9}  {r['source']:<12} {r['last_used_source']:<9} {r['launch_count']:<4} {name:<26} {target}")
+
+    print(f"\nShowing {len(shown)} / {len(rows)} tracked applications ({format_size(total_sz)} total)  |  DB: {DB_PATH}")
+
+
+def cmd_status(_args):
+    conn = init_db()
+    drain_live_cmd_log(conn)
+    total = conn.execute("SELECT COUNT(*) FROM apps WHERE installed = 1").fetchone()[0]
+    ignored = conn.execute("SELECT COUNT(*) FROM apps WHERE installed = 1 AND ignored = 1").fetchone()[0]
+    by_src = conn.execute("SELECT source, COUNT(*) as c FROM apps WHERE installed = 1 AND ignored = 0 GROUP BY source ORDER BY c DESC").fetchall()
+    by_det = conn.execute("SELECT last_used_source, COUNT(*) as c FROM apps WHERE installed = 1 AND ignored = 0 GROUP BY last_used_source").fetchall()
+    svc = subprocess.run(["systemctl", "--user", "is-active", "app-audit.service"], capture_output=True, text=True).stdout.strip()
+    print(f"Service status : {svc or 'not installed'}")
+    print(f"Location       : {APP_DIR}")
+    print(f"Database       : {DB_PATH}")
+    print(f"Tracked total  : {total} (protected/ignored: {ignored})")
+    print("By source      : " + ", ".join(f"{r['source']}={r['c']}" for r in by_src))
+    print("By detection   : " + ", ".join(f"{r['last_used_source']}={r['c']}" for r in by_det))
+
+
+def main():
+    sources = ["all", "apt", "apt-cli", "flatpak", "snap", "uv-tool", "pipx", "npm-global", "local-bin", "usr-local-bin", "go-bin", "cargo-bin", "pentest-bin", "github", "appimage", "custom"]
+    parser = argparse.ArgumentParser(prog="app-audit", description="Environment-agnostic Linux app & CLI tool tracker + uninstaller")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("scan", help="Discover all apps, CLI tools, GitHub repos & parse shell history")
+
+    p_daemon = sub.add_parser("daemon", help="Run background /proc + live-cmd monitor")
+    p_daemon.add_argument("--interval", type=int, default=15, help="Poll interval in seconds (default: 15)")
+
+    p_rep = sub.add_parser("report", help="Show least-used / largest unused applications")
+    p_rep.add_argument("--days", type=int, default=None, help="Only show apps unused for at least N days")
+    p_rep.add_argument("--never", action="store_true", help="Only show apps never detected as used")
+    p_rep.add_argument("--source", choices=sources, default="all")
+    p_rep.add_argument("--sort", choices=["age", "size"], default="age", help="Sort by longest unused (age) or largest disk size (size)")
+    p_rep.add_argument("--include-ignored", action="store_true", help="Include protected/ignored apps")
+    p_rep.add_argument("--limit", type=int, default=0, help="Limit number of rows shown")
+    p_rep.add_argument("--rescan", action="store_true", help="Rescan inventory & shell history before reporting")
+    p_rep.add_argument("--json", action="store_true", help="Output as JSON")
+
+    p_clean = sub.add_parser("clean", help="Interactive cleanup wizard (supports --fzf)")
+    p_clean.add_argument("--days", type=int, default=30, help="Target apps unused for at least N days (default: 30)")
+    p_clean.add_argument("--never", action="store_true", help="Only target apps never detected as used")
+    p_clean.add_argument("--source", choices=sources, default="all")
+    p_clean.add_argument("--sort", choices=["age", "size"], default="size", help="Sort candidates by size (default) or age")
+    p_clean.add_argument("--fzf", action="store_true", help="Use fzf multi-select picker")
+    p_clean.add_argument("--dry-run", action="store_true", help="Preview without deleting")
+
+    p_rm = sub.add_parser("remove", help="Uninstall or delete a tracked app/tool/repo")
+    p_rm.add_argument("query", help="App name, binary, or app_key")
+    p_rm.add_argument("--dry-run", action="store_true", help="Preview without deleting")
+    p_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+
+    p_ign = sub.add_parser("ignore", help="Hide and protect an app from reports/cleanup")
+    p_ign.add_argument("query", help="App name, binary, or app_key")
+
+    p_unign = sub.add_parser("unignore", help="Remove an app from the protected/ignored list")
+    p_unign.add_argument("query", help="App name, binary, or app_key")
+
+    sub.add_parser("status", help="Show tracker status and breakdown")
+
+    args = parser.parse_args()
+    if args.cmd == "scan":
+        conn = init_db()
+        n = sync_inventory(conn)
+        live_now = poll_once(conn, set())
+        print(f"Scanned {n} installed apps/tools/repos ({live_now} currently running).")
+    elif args.cmd == "daemon":
+        run_daemon(args.interval)
+    elif args.cmd == "remove":
+        cmd_remove(args)
+    elif args.cmd == "clean":
+        cmd_clean(args)
+    elif args.cmd == "ignore":
+        cmd_ignore(args, 1)
+    elif args.cmd == "unignore":
+        cmd_ignore(args, 0)
+    elif args.cmd == "status":
+        cmd_status(args)
+    else:
+        if args.cmd is None:
+            args = p_rep.parse_args([])
+        cmd_report(args)
+
+
+if __name__ == "__main__":
+    main()

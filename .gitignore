@@ -1,0 +1,10 @@
+# Local usage database & transient logs (contains personal command/app history)
+usage.db
+usage.db-wal
+usage.db-shm
+live_cmds.log
+.live_cmds.*.tmp
+
+# Python artifacts
+__pycache__/
+*.pyc

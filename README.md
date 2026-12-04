@@ -37,7 +37,7 @@ git clone [https://github.com/0xcybermonk/app-audit.git](https://github.com/0xcy
 chmod +x ~/app-audit/app-audit
 mkdir -p ~/.local/bin
 ln -sf ~/app-audit/app-audit ~/.local/bin/app-audit
-
+```
 
 Ensure `~/.local/bin` is in your `PATH`, then run the initial scan:
 

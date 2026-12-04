@@ -1,32 +1,28 @@
 # app-audit
 
-**Environment-agnostic Linux application & CLI tool usage tracker and uninstaller.**
+Environment-agnostic Linux application and CLI tool usage tracker and uninstaller.
 
-`app-audit` tracks when you last used every installed application, CLI tool, and cloned GitHub repository on your Linux machine — regardless of desktop environment (**Sway, Hyprland, GNOME, KDE, i3, X11, Wayland, or headless**) and regardless of how it was installed.
+`app-audit` tracks when you last used every installed application, CLI tool, and cloned GitHub repository on your Linux machine—regardless of desktop environment (Sway, Hyprland, GNOME, KDE, i3, X11, Wayland, or headless) and regardless of how it was installed.
 
 Zero external Python dependencies (pure Python 3 standard library + SQLite).
-
----
 
 ## Features
 
 - **System-Wide Discovery Across Every Source:**
-  - **APT GUI apps** (`.desktop` entries) & **user-installed APT CLI tools** (automatically filters out root OS/systemd daemons)
-  - **Flatpak** & **Snap** user applications
-  - **`uv tool`**, **`pipx`**, and **`npm -g`** global packages
-  - **AppImages** (`~/Applications`, `~/Downloads`, `~`)
-  - **Local binaries & scripts** (`~/.local/bin`, `/usr/local/bin`, `~/go/bin`, `~/.cargo/bin`, `~/pentest-tools/bin`)
-  - **Cloned GitHub repositories** (`~`, `~/tools`, `~/CustomScripts`, `/opt`)
+  - APT GUI apps (`.desktop` entries) and user-installed APT CLI tools (automatically filters out root OS/systemd daemons)
+  - Flatpak and Snap user applications
+  - `uv tool`, `pipx`, and `npm -g` global packages
+  - AppImages (`~/Applications`, `~/Downloads`, `~`)
+  - Local binaries and scripts (`~/.local/bin`, `/usr/local/bin`, `~/go/bin`, `~/.cargo/bin`, `~/pentest-tools/bin`)
+  - Cloned GitHub repositories (`~`, `~/tools`, `~/CustomScripts`, `/opt`)
 - **4-Layer Usage Detection:**
-  1. **Live `/proc` daemon** — polls user processes every 15s (matches `comm`, `exe`, `cmdline`, `cwd`, Snap paths, and Flatpak `cgroup` scopes).
+  1. **Live `/proc` daemon** — polls user processes every 15s (matches `comm`, `exe`, `cmdline`, `cwd`, Snap paths, and Flatpak cgroup scopes).
   2. **Zero-lag Zsh `preexec` hook** — logs sub-second CLI invocations directly to `live_cmds.log` in pure Zsh (~0 ms overhead).
   3. **Shell history parsing** — reads `~/.zsh_history` (exact timestamps) and `~/.bash_history`.
   4. **Day-1 heuristics** — seeds initial timestamps from `~/.config/`, `~/.cache/`, `~/.local/share/`, and `~/.var/app/`.
-- **Disk Size Reporting:** Shows real installed size per app/package/repo with `--sort size`.
+- **Disk Size Reporting:** Shows real installed size per app, package, or repo with `--sort size`.
 - **Safe Package-Manager-Aware Removal:** `app-audit remove` and interactive `app-audit clean` (with optional `fzf` multi-select) run the right uninstaller (`apt purge`, `flatpak uninstall`, `snap remove`, `uv tool uninstall`, `pipx uninstall`, `npm uninstall -g`, or file/repo deletion) after confirmation.
 - **Protect / Ignore List:** Hide and protect critical tools from reports and accidental removal.
-
----
 
 ## Requirements
 
@@ -34,16 +30,14 @@ Zero external Python dependencies (pure Python 3 standard library + SQLite).
 - `systemd --user` (optional, for background tracking)
 - `fzf` (optional, for `app-audit clean --fzf`)
 
----
-
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/app-audit.git ~/app-audit
+git clone [https://github.com/0xcybermonk/app-audit.git](https://github.com/0xcybermonk/app-audit.git) ~/app-audit
 chmod +x ~/app-audit/app-audit
 mkdir -p ~/.local/bin
 ln -sf ~/app-audit/app-audit ~/.local/bin/app-audit
-```
+
 
 Ensure `~/.local/bin` is in your `PATH`, then run the initial scan:
 

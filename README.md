@@ -138,7 +138,6 @@ app-audit unignore <name-or-key>
 ```text
 LAST USED                SIZE  SOURCE       DETECTED  RUNS NAME                       TARGET / BINARY
 ----------------------------------------------------------------------------------------------------------------
-3mo (106d) ago         5.7 GB  github       history   0    Hiring_task                /home/user/Hiring_task
 1mo (36d) ago        475.4 MB  flatpak      heuristic 0    LibreWolf                  io.gitlab.librewolf-community
 3mo (96d) ago        468.3 MB  apt          heuristic 0    Caido                      caido
 3mo (105d) ago       139.4 MB  flatpak      heuristic 0    VLC media player           org.videolan.VLC
